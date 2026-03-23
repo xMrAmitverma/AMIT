@@ -1,0 +1,1671 @@
+// server.js
+// WinGo Prediction System v10.0 - REAL DYNAMIC INTELLIGENT SYSTEM
+// No Fake Learning | No Skip System | Real Model Training | Dynamic Adaptation
+
+const express = require('express');
+const axios = require('axios');
+const winston = require('winston');
+const fs = require('fs');
+const path = require('path');
+const { v4: uuidv4 } = require('uuid');
+const { Client } = require('pg');
+
+// Ensure logs directory exists
+if (!fs.existsSync('logs')) {
+    fs.mkdirSync('logs');
+}
+
+// ═══════════════════════════════════════════════════════════════
+// LOGGING
+// ═══════════════════════════════════════════════════════════════
+const logger = winston.createLogger({
+    level: 'info',
+    format: winston.format.combine(winston.format.timestamp(), winston.format.json()),
+    transports: [
+        new winston.transports.Console({ format: winston.format.simple() }),
+        new winston.transports.File({ filename: 'logs/error.log', level: 'error' }),
+        new winston.transports.File({ filename: 'logs/combined.log' })
+    ]
+});
+
+// ═══════════════════════════════════════════════════════════════
+// DATABASE CONNECTION
+// ═══════════════════════════════════════════════════════════════
+const DATABASE_URL = 'postgresql://acierxdb_user:4RpxJbUKJcTokSTQAHXajJNtCThcD4N9@dpg-d5r2ss94tr6s73dqbbdg-a.virginia-postgres.render.com/acierxdb';
+
+const dbClient = new Client({
+    connectionString: DATABASE_URL,
+    ssl: {
+        rejectUnauthorized: false
+    }
+});
+
+async function initializeDatabase() {
+    try {
+        await dbClient.connect();
+        logger.info('✅ Connected to PostgreSQL database');
+        
+        // Create tables if they don't exist
+        await dbClient.query(`
+            CREATE TABLE IF NOT EXISTS predictions (
+                id UUID PRIMARY KEY,
+                period VARCHAR(20) NOT NULL,
+                prediction VARCHAR(10) NOT NULL,
+                confidence INTEGER NOT NULL,
+                tier VARCHAR(20),
+                recommendation TEXT,
+                agreement INTEGER,
+                market_condition VARCHAR(20),
+                status VARCHAR(10) DEFAULT 'Pending',
+                actual VARCHAR(10),
+                actual_number INTEGER,
+                created_at TIMESTAMP DEFAULT NOW(),
+                updated_at TIMESTAMP DEFAULT NOW()
+            );
+            
+            CREATE TABLE IF NOT EXISTS prediction_history (
+                id SERIAL PRIMARY KEY,
+                prediction_id UUID REFERENCES predictions(id),
+                period VARCHAR(20) NOT NULL,
+                prediction VARCHAR(10) NOT NULL,
+                actual VARCHAR(10),
+                status VARCHAR(10) NOT NULL,
+                confidence INTEGER NOT NULL,
+                timestamp BIGINT NOT NULL
+            );
+            
+            CREATE TABLE IF NOT EXISTS system_stats (
+                id SERIAL PRIMARY KEY,
+                total_predictions INTEGER DEFAULT 0,
+                total_wins INTEGER DEFAULT 0,
+                total_losses INTEGER DEFAULT 0,
+                consecutive_wins INTEGER DEFAULT 0,
+                consecutive_losses INTEGER DEFAULT 0,
+                last_updated TIMESTAMP DEFAULT NOW()
+            );
+            
+            CREATE TABLE IF NOT EXISTS model_weights (
+                model_name VARCHAR(50) PRIMARY KEY,
+                weight FLOAT NOT NULL,
+                wins INTEGER DEFAULT 0,
+                total INTEGER DEFAULT 0,
+                recent_accuracy FLOAT DEFAULT 0.5,
+                last_updated TIMESTAMP DEFAULT NOW()
+            );
+        `);
+        
+        logger.info('✅ Database tables initialized');
+    } catch (error) {
+        logger.error(`❌ Database initialization error: ${error.message}`);
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════
+// EXPRESS SETUP
+// ═══════════════════════════════════════════════════════════════
+const app = express();
+const PORT = process.env.PORT || 3000;
+app.use(express.json());
+app.use((req, res, next) => {
+    res.header('Access-Control-Allow-Origin', '*');
+    res.header('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    res.header('Access-Control-Allow-Headers', 'Content-Type');
+    next();
+});
+
+// ═══════════════════════════════════════════════════════════════
+// CONFIGURATION
+// ═══════════════════════════════════════════════════════════════
+const CONFIG = {
+    RETRY_ATTEMPTS: 3,
+    RETRY_DELAY: 1000,
+    MIN_DATA_FOR_PREDICTION: 100,
+    CONTINUOUS_LEARNING_INTERVAL: 180000, // 3 minutes
+    MODEL_UPDATE_AFTER_PREDICTIONS: 10,
+    BASE_CONFIDENCE_THRESHOLD: 0.55,
+    MIN_CONFIDENCE_THRESHOLD: 0.52,
+    MAX_CONFIDENCE_THRESHOLD: 0.70,
+    LEARNING_RATE: 0.01,
+    MOMENTUM: 0.9,
+    SEQUENCE_LENGTHS: [3, 4, 5, 6, 7, 8],
+    MARKOV_ORDER: 2,
+    INITIAL_WEIGHTS: {
+        'pattern': 0.20,
+        'markov': 0.20,
+        'frequency': 0.20,
+        'neural': 0.20,
+        'trend': 0.20
+    }
+};
+
+// ═══════════════════════════════════════════════════════════════
+// GLOBAL STATE
+// ═══════════════════════════════════════════════════════════════
+let systemReady = false;
+let dataBuffer = [];
+let predictionHistory = [];
+let seenPeriods = new Set();
+let totalPredictions = 0;
+let totalWins = 0;
+let totalLosses = 0;
+let consecutiveWins = 0;
+let consecutiveLosses = 0;
+
+let modelWeights = { ...CONFIG.INITIAL_WEIGHTS };
+let modelPerformance = {
+    'pattern': { wins: 0, total: 0, recentAccuracy: 0.5 },
+    'markov': { wins: 0, total: 0, recentAccuracy: 0.5 },
+    'frequency': { wins: 0, total: 0, recentAccuracy: 0.5 },
+    'neural': { wins: 0, total: 0, recentAccuracy: 0.5 },
+    'trend': { wins: 0, total: 0, recentAccuracy: 0.5 }
+};
+
+let neuralWeights = {
+    inputToHidden: null,
+    hiddenToOutput: null,
+    hiddenBias: null,
+    outputBias: null
+};
+
+let patternDatabase = new Map();
+let markovChains = new Map();
+let trendAnalyzer = {
+    shortTerm: [],
+    mediumTerm: [],
+    longTerm: []
+};
+
+let marketState = {
+    volatility: 0,
+    bias: 0.5,
+    entropy: 0,
+    recentTrend: 'NEUTRAL',
+    confidence: 0.5,
+    lastUpdate: 0
+};
+
+let predictionsSinceUpdate = 0;
+let lastModelUpdate = Date.now();
+let isTraining = false;
+
+// ═══════════════════════════════════════════════════════════════
+// UTILITIES
+// ═══════════════════════════════════════════════════════════════
+const toBigSmall = (n) => (n >= 5 ? 'BIG' : 'SMALL');
+const toBinary = (n) => (n >= 5 ? 1 : 0);
+
+function generateWingoApiUrl() {
+    // 🎰 Win Go 1Min Lottery API Generator
+    const today = new Date();
+    const dateStr = today.toISOString().slice(0, 10).replace(/-/g, "");
+    
+    // Calculate minutes since midnight
+    const startOfDay = new Date(today.setHours(0, 0, 0, 0));
+    const minutesSinceMidnight = Math.floor((Date.now() - startOfDay.getTime()) / 60000);
+    const drawNumber = (minutesSinceMidnight + 1440) % 1440;
+    const drawNumberStr = String(drawNumber).padStart(4, "0");
+    
+    // Generate URL for past 100 draws
+    const url = `https://wingo.oss-ap-southeast-7.aliyuncs.com/WinGo_1_${dateStr}10001${drawNumberStr}_past100_draws`;
+    return url;
+}
+
+function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function sigmoid(x) {
+    if (x > 700) return 1;
+    if (x < -700) return 0;
+    return 1 / (1 + Math.exp(-x));
+}
+
+function calculateStats(arr) {
+    if (!arr || arr.length === 0) return { mean: 0, std: 0, variance: 0 };
+    const mean = arr.reduce((a, b) => a + b, 0) / arr.length;
+    const variance = arr.reduce((sum, val) => sum + Math.pow(val - mean, 2), 0) / arr.length;
+    return { mean, std: Math.sqrt(variance), variance };
+}
+
+function calculateEntropy(arr) {
+    if (!arr || arr.length === 0) return 0;
+    const freq = {};
+    arr.forEach(val => freq[val] = (freq[val] || 0) + 1);
+    let entropy = 0;
+    for (const count of Object.values(freq)) {
+        const p = count / arr.length;
+        if (p > 0) entropy -= p * Math.log2(p);
+    }
+    return entropy;
+}
+
+// ═══════════════════════════════════════════════════════════════
+// DATA FETCHING & MANAGEMENT
+// ═══════════════════════════════════════════════════════════════
+async function fetchData(attempt = 0) {
+    try {
+        const url = generateWingoApiUrl();
+        logger.info(`Fetching data from: ${url}`);
+        
+        const response = await axios.get(url, { timeout: 15000 });
+        if (!Array.isArray(response.data)) {
+            throw new Error('Invalid API response format');
+        }
+        
+        const validData = [];
+        const seen = new Set();
+        
+        for (const item of response.data) {
+            try {
+                const issueNumber = item?.issueNumber;
+                const number = item?.content?.number;
+                
+                if (!issueNumber || number == null || seen.has(issueNumber)) continue;
+                
+                const parsed = parseInt(String(number), 10);
+                if (isNaN(parsed) || parsed < 0 || parsed > 9) continue;
+                
+                seen.add(issueNumber);
+                validData.push({
+                    issueNumber: String(issueNumber),
+                    number: parsed,
+                    bigSmall: toBigSmall(parsed),
+                    binary: toBinary(parsed),
+                    timestamp: Date.now()
+                });
+            } catch (e) {
+                continue;
+            }
+        }
+        
+        logger.info(`Fetched ${validData.length} valid records`);
+        return validData;
+    } catch (error) {
+        if (attempt < CONFIG.RETRY_ATTEMPTS) {
+            await sleep(CONFIG.RETRY_DELAY * (attempt + 1));
+            return fetchData(attempt + 1);
+        }
+        logger.error(`Failed to fetch data after ${CONFIG.RETRY_ATTEMPTS} attempts: ${error.message}`);
+        return [];
+    }
+}
+
+function updateDataBuffer(newData) {
+    const existingPeriods = new Set(dataBuffer.map(d => d.issueNumber));
+    for (const item of newData) {
+        if (!existingPeriods.has(item.issueNumber)) {
+            dataBuffer.unshift(item);
+        }
+    }
+    if (dataBuffer.length > 200) {
+        dataBuffer = dataBuffer.slice(0, 200);
+    }
+    return dataBuffer;
+}
+
+// ═══════════════════════════════════════════════════════════════
+// MARKET ANALYSIS
+// ═══════════════════════════════════════════════════════════════
+function analyzeMarketState(data) {
+    if (data.length < 30) return marketState;
+    const recent50 = data.slice(0, Math.min(50, data.length));
+    const binary = recent50.map(d => d.binary);
+    const numbers = recent50.map(d => d.number);
+    const stats = calculateStats(numbers);
+    const volatility = stats.std / (stats.mean + 0.001);
+    const entropy = calculateEntropy(binary);
+    const bigCount = binary.filter(b => b === 1).length;
+    const bias = bigCount / binary.length;
+    const recent10 = binary.slice(0, 10);
+    const bigRecent = recent10.filter(b => b === 1).length;
+    let recentTrend = 'NEUTRAL';
+    if (bigRecent >= 7) recentTrend = 'STRONG_BIG';
+    else if (bigRecent >= 6) recentTrend = 'BIAS_BIG';
+    else if (bigRecent <= 3) recentTrend = 'STRONG_SMALL';
+    else if (bigRecent <= 4) recentTrend = 'BIAS_SMALL';
+    const confidence = 1 - Math.abs(bias - 0.5) * 2;
+    marketState = {
+        volatility,
+        bias,
+        entropy,
+        recentTrend,
+        confidence: Math.max(0.3, Math.min(0.9, confidence)),
+        lastUpdate: Date.now()
+    };
+    return marketState;
+}
+
+// ═══════════════════════════════════════════════════════════════
+// MODEL TRAINING
+// ═══════════════════════════════════════════════════════════════
+function trainPatternRecognition(data) {
+    const binary = data.map(d => d.binary);
+    patternDatabase.clear();
+    for (const len of CONFIG.SEQUENCE_LENGTHS) {
+        for (let i = 0; i <= binary.length - len - 1; i++) {
+            const pattern = binary.slice(i, i + len).join('');
+            const next = binary[i + len];
+            if (!patternDatabase.has(pattern)) {
+                patternDatabase.set(pattern, { 0: 0, 1: 0, total: 0, confidence: 0.5 });
+            }
+            const stats = patternDatabase.get(pattern);
+            stats[next]++;
+            stats.total++;
+            stats.confidence = Math.max(stats[0], stats[1]) / stats.total;
+        }
+    }
+    logger.info(`✓ Patterns trained: ${patternDatabase.size} unique patterns`);
+}
+
+function trainMarkovChains(data) {
+    markovChains.clear();
+    for (let order = 1; order <= CONFIG.MARKOV_ORDER; order++) {
+        for (let i = 0; i <= data.length - order - 1; i++) {
+            const state = data.slice(i, i + order).map(d => d.number).join('-');
+            const next = data[i + order].bigSmall;
+            if (!markovChains.has(state)) {
+                markovChains.set(state, { BIG: 0, SMALL: 0, total: 0, confidence: 0.5 });
+            }
+            const stats = markovChains.get(state);
+            stats[next]++;
+            stats.total++;
+            stats.confidence = Math.max(stats.BIG, stats.SMALL) / stats.total;
+        }
+    }
+    logger.info(`✓ Markov chains trained: ${markovChains.size} states`);
+}
+
+function initializeNeuralNetwork(inputSize = 20, hiddenSize = 15) {
+    const xavier = (rows, cols) => {
+        const limit = Math.sqrt(6 / (rows + cols));
+        return Array(rows).fill(0).map(() => 
+            Array(cols).fill(0).map(() => (Math.random() * 2 - 1) * limit)
+        );
+    };
+    neuralWeights.inputToHidden = xavier(hiddenSize, inputSize);
+    neuralWeights.hiddenToOutput = Array(hiddenSize).fill(0).map(() => (Math.random() * 2 - 1) * 0.1);
+    neuralWeights.hiddenBias = Array(hiddenSize).fill(0).map(() => Math.random() * 0.1);
+    neuralWeights.outputBias = Math.random() * 0.1;
+    logger.info(`✓ Neural network initialized: ${inputSize}→${hiddenSize}→1`);
+}
+
+function trainNeuralNetwork(data) {
+    if (!neuralWeights.inputToHidden) {
+        initializeNeuralNetwork();
+    }
+    const binary = data.map(d => d.binary);
+    const inputSize = 20;
+    if (binary.length <= inputSize) return;
+    const epochs = 5;
+    for (let epoch = 0; epoch < epochs; epoch++) {
+        let totalError = 0;
+        let samples = 0;
+        for (let i = inputSize; i < binary.length; i++) {
+            const input = binary.slice(i - inputSize, i);
+            const target = binary[i];
+            // Forward
+            const hidden = neuralWeights.inputToHidden.map((weights, j) => {
+                const sum = weights.reduce((acc, w, k) => acc + w * input[k], 0) + neuralWeights.hiddenBias[j];
+                return sigmoid(sum);
+            });
+            const outputSum = hidden.reduce((acc, h, j) => acc + h * neuralWeights.hiddenToOutput[j], 0) + neuralWeights.outputBias;
+            const output = sigmoid(outputSum);
+            const error = target - output;
+            totalError += Math.abs(error);
+            samples++;
+            // Backward
+            const outputGrad = error * output * (1 - output);
+            for (let j = 0; j < hidden.length; j++) {
+                neuralWeights.hiddenToOutput[j] += CONFIG.LEARNING_RATE * outputGrad * hidden[j];
+            }
+            neuralWeights.outputBias += CONFIG.LEARNING_RATE * outputGrad;
+            for (let j = 0; j < neuralWeights.inputToHidden.length; j++) {
+                const hiddenGrad = outputGrad * neuralWeights.hiddenToOutput[j] * hidden[j] * (1 - hidden[j]);
+                for (let k = 0; k < input.length; k++) {
+                    neuralWeights.inputToHidden[j][k] += CONFIG.LEARNING_RATE * hiddenGrad * input[k];
+                }
+                neuralWeights.hiddenBias[j] += CONFIG.LEARNING_RATE * hiddenGrad;
+            }
+        }
+    }
+    logger.info(`✓ Neural network trained: ${epochs} epochs`);
+}
+
+function trainTrendAnalyzer(data) {
+    const binary = data.map(d => d.binary);
+    trendAnalyzer.shortTerm = binary.slice(0, 10);
+    trendAnalyzer.mediumTerm = binary.slice(0, 30);
+    trendAnalyzer.longTerm = binary.slice(0, 60);
+    logger.info(`✓ Trend analyzer updated`);
+}
+
+async function trainAllModels(data) {
+    if (isTraining) return false;
+    isTraining = true;
+    logger.info('🧠 REAL MODEL TRAINING STARTED...');
+    const startTime = Date.now();
+    try {
+        await Promise.all([
+            Promise.resolve(trainPatternRecognition(data)),
+            Promise.resolve(trainMarkovChains(data)),
+            Promise.resolve(trainNeuralNetwork(data)),
+            Promise.resolve(trainTrendAnalyzer(data))
+        ]);
+        analyzeMarketState(data);
+        const duration = Date.now() - startTime;
+        logger.info(`✅ MODEL TRAINING COMPLETE (${duration}ms)`);
+        return true;
+    } catch (error) {
+        logger.error(`❌ Model training error: ${error.message}`);
+        return false;
+    } finally {
+        isTraining = false;
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════
+// PREDICTION ALGORITHMS
+// ═══════════════════════════════════════════════════════════════
+function predictWithPatterns(data) {
+    const binary = data.map(d => d.binary);
+    let bestConf = 0;
+    let bestPred = null;
+    for (const len of CONFIG.SEQUENCE_LENGTHS) {
+        if (binary.length < len) continue;
+        const recentPattern = binary.slice(0, len).join('');
+        if (patternDatabase.has(recentPattern)) {
+            const stats = patternDatabase.get(recentPattern);
+            if (stats.total >= 3 && stats.confidence > bestConf) {
+                bestConf = stats.confidence;
+                bestPred = stats[1] > stats[0] ? 'BIG' : 'SMALL';
+            }
+        }
+    }
+    if (bestPred) {
+        return { prediction: bestPred, confidence: bestConf, source: 'pattern' };
+    }
+    const recentBig = binary.slice(0, 10).filter(b => b === 1).length;
+    return {
+        prediction: recentBig >= 5 ? 'BIG' : 'SMALL',
+        confidence: 0.52,
+        source: 'pattern_fallback'
+    };
+}
+
+function predictWithMarkov(data) {
+    for (let order = CONFIG.MARKOV_ORDER; order >= 1; order--) {
+        if (data.length < order) continue;
+        const state = data.slice(0, order).map(d => d.number).join('-');
+        if (markovChains.has(state)) {
+            const stats = markovChains.get(state);
+            if (stats.total >= 2) {
+                return {
+                    prediction: stats.BIG > stats.SMALL ? 'BIG' : 'SMALL',
+                    confidence: stats.confidence,
+                    source: `markov_order${order}`
+                };
+            }
+        }
+    }
+    const lastBigSmall = data[0].bigSmall;
+    return {
+        prediction: lastBigSmall === 'BIG' ? 'SMALL' : 'BIG',
+        confidence: 0.51,
+        source: 'markov_fallback'
+    };
+}
+
+function predictWithFrequency(data) {
+    const windows = [10, 20, 30];
+    const predictions = [];
+    for (const window of windows) {
+        if (data.length < window) continue;
+        const recent = data.slice(0, window);
+        const bigCount = recent.filter(d => d.bigSmall === 'BIG').length;
+        const ratio = bigCount / window;
+        predictions.push({
+            prediction: bigCount >= window / 2 ? 'BIG' : 'SMALL',
+            confidence: Math.abs(ratio - 0.5) * 2,
+            weight: 1 / window
+        });
+    }
+    if (predictions.length === 0) {
+        return { prediction: 'BIG', confidence: 0.50, source: 'frequency_insufficient' };
+    }
+    const bigScore = predictions.filter(p => p.prediction === 'BIG')
+        .reduce((sum, p) => sum + p.confidence * p.weight, 0);
+    const smallScore = predictions.filter(p => p.prediction === 'SMALL')
+        .reduce((sum, p) => sum + p.confidence * p.weight, 0);
+    const totalScore = bigScore + smallScore;
+    const finalConf = totalScore > 0 ? Math.max(bigScore, smallScore) / totalScore : 0.5;
+    return {
+        prediction: bigScore > smallScore ? 'BIG' : 'SMALL',
+        confidence: Math.min(finalConf + 0.05, 0.75),
+        source: 'frequency'
+    };
+}
+
+function predictWithNeural(data) {
+    if (!neuralWeights.inputToHidden) {
+        return { prediction: 'BIG', confidence: 0.50, source: 'neural_uninitialized' };
+    }
+    const binary = data.map(d => d.binary);
+    const inputSize = 20;
+    if (binary.length < inputSize) {
+        return { prediction: 'BIG', confidence: 0.50, source: 'neural_insufficient' };
+    }
+    const input = binary.slice(0, inputSize);
+    const hidden = neuralWeights.inputToHidden.map((weights, j) => {
+        const sum = weights.reduce((acc, w, k) => acc + w * input[k], 0) + neuralWeights.hiddenBias[j];
+        return sigmoid(sum);
+    });
+    const outputSum = hidden.reduce((acc, h, j) => acc + h * neuralWeights.hiddenToOutput[j], 0) + neuralWeights.outputBias;
+    const output = sigmoid(outputSum);
+    const confidence = Math.abs(output - 0.5) * 2;
+    return {
+        prediction: output >= 0.5 ? 'BIG' : 'SMALL',
+        confidence: Math.min(confidence + 0.10, 0.80),
+        source: 'neural'
+    };
+}
+
+function predictWithTrend(data) {
+    const shortBig = trendAnalyzer.shortTerm.filter(b => b === 1).length;
+    const mediumBig = trendAnalyzer.mediumTerm.filter(b => b === 1).length;
+    const longBig = trendAnalyzer.longTerm.filter(b => b === 1).length;
+    const shortRatio = shortBig / (trendAnalyzer.shortTerm.length || 1);
+    const mediumRatio = mediumBig / (trendAnalyzer.mediumTerm.length || 1);
+    const longRatio = longBig / (trendAnalyzer.longTerm.length || 1);
+    const deviation = Math.abs(shortRatio - mediumRatio);
+    let prediction, confidence;
+    if (deviation > 0.3) {
+        prediction = shortRatio > mediumRatio ? 'SMALL' : 'BIG';
+        confidence = Math.min(deviation + 0.20, 0.75);
+    } else {
+        const avgRatio = (shortRatio * 0.5 + mediumRatio * 0.3 + longRatio * 0.2);
+        prediction = avgRatio >= 0.5 ? 'BIG' : 'SMALL';
+        confidence = Math.abs(avgRatio - 0.5) * 2 + 0.05;
+    }
+    return {
+        prediction,
+        confidence: Math.max(0.52, Math.min(confidence, 0.78)),
+        source: 'trend'
+    };
+}
+
+// ═══════════════════════════════════════════════════════════════
+// ENSEMBLE & WEIGHTS
+// ═══════════════════════════════════════════════════════════════
+function generateEnsemblePrediction(data) {
+    const predictions = {
+        pattern: predictWithPatterns(data),
+        markov: predictWithMarkov(data),
+        frequency: predictWithFrequency(data),
+        neural: predictWithNeural(data),
+        trend: predictWithTrend(data)
+    };
+
+    let bigScore = 0, smallScore = 0;
+    for (const [model, pred] of Object.entries(predictions)) {
+        const weight = modelWeights[model] || 0.2;
+        const score = (pred.confidence || 0.5) * weight;
+        if (pred.prediction === 'BIG') bigScore += score;
+        else smallScore += score;
+    }
+
+    const totalScore = bigScore + smallScore;
+    const finalPrediction = bigScore > smallScore ? 'BIG' : 'SMALL';
+    let rawConfidence = totalScore > 0 ? Math.max(bigScore, smallScore) / totalScore : 0.5;
+
+    const votes = Object.values(predictions);
+    const bigVotes = votes.filter(p => p.prediction === 'BIG').length;
+    const agreement = votes.length > 0 ? Math.max(bigVotes, votes.length - bigVotes) / votes.length : 0.5;
+
+    let finalConfidence = rawConfidence;
+    if (agreement >= 0.8) finalConfidence += 0.08;
+    else if (agreement >= 0.6) finalConfidence += 0.04;
+
+    if (marketState.entropy > 0.95) finalConfidence *= 0.85;
+    else if (marketState.volatility > 0.6) finalConfidence *= 0.90;
+
+    if (consecutiveWins >= 5) finalConfidence += 0.05;
+    if (consecutiveWins >= 10) finalConfidence += 0.05;
+    if (consecutiveLosses >= 1) finalConfidence -= 0.05;
+    if (consecutiveLosses >= 2) finalConfidence -= 0.05;
+
+    finalConfidence = Math.max(0.50, Math.min(0.92, finalConfidence));
+
+    let tier, recommendation;
+    const conf = finalConfidence * 100;
+    if (conf >= 78 && agreement >= 0.8) {
+        tier = 'ULTRA_HIGH';
+        recommendation = '💎💎 MAX CONFIDENCE';
+    } else if (conf >= 70 && agreement >= 0.7) {
+        tier = 'HIGH';
+        recommendation = '🎯 HIGH CONFIDENCE';
+    } else if (conf >= 63 && agreement >= 0.6) {
+        tier = 'MEDIUM';
+        recommendation = '✅ MEDIUM CONFIDENCE';
+    } else if (conf >= 55) {
+        tier = 'LOW';
+        recommendation = '⚠️ LOW CONFIDENCE';
+    } else {
+        tier = 'VERY_LOW';
+        recommendation = '🔴 VERY LOW - PROCEED WITH CAUTION';
+    }
+
+    return {
+        prediction: finalPrediction,
+        confidence: Math.round(finalConfidence * 100),
+        tier,
+        recommendation,
+        agreement: Math.round(agreement * 100),
+        marketCondition: marketState.recentTrend,
+        modelOutputs: predictions,
+        weights: { ...modelWeights }
+    };
+}
+
+function updateModelWeights(modelName, wasCorrect) {
+    const perf = modelPerformance[modelName];
+    if (!perf) return;
+    perf.total++;
+    if (wasCorrect) perf.wins++;
+    perf.recentAccuracy = perf.recentAccuracy * 0.9 + (wasCorrect ? 1 : 0) * 0.1;
+
+    const totalPerformance = Object.values(modelPerformance)
+        .reduce((sum, p) => sum + (p.recentAccuracy || 0.5), 0);
+    for (const [model, p] of Object.entries(modelPerformance)) {
+        const newWeight = (p.recentAccuracy || 0.5) / totalPerformance;
+        modelWeights[model] = modelWeights[model] * 0.7 + newWeight * 0.3;
+    }
+
+    const totalWeight = Object.values(modelWeights).reduce((a, b) => a + b, 0);
+    for (const model in modelWeights) {
+        modelWeights[model] = totalWeight > 0 ? modelWeights[model] / totalWeight : 0.2;
+    }
+    logger.info(`📊 Model weights updated - ${modelName}: ${(modelWeights[modelName] * 100).toFixed(1)}%`);
+}
+
+// ═══════════════════════════════════════════════════════════════
+// DATABASE OPERATIONS
+// ═══════════════════════════════════════════════════════════════
+async function savePredictionToDB(prediction) {
+    try {
+        await dbClient.query(
+            'INSERT INTO predictions (id, period, prediction, confidence, tier, recommendation, agreement, market_condition, status, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())',
+            [
+                prediction.id,
+                prediction.period,
+                prediction.prediction,
+                prediction.confidence,
+                prediction.tier,
+                prediction.recommendation,
+                prediction.agreement,
+                prediction.marketCondition,
+                'Pending'
+            ]
+        );
+        
+        await dbClient.query(
+            'INSERT INTO prediction_history (prediction_id, period, prediction, status, confidence, timestamp) VALUES ($1, $2, $3, $4, $5, $6)',
+            [
+                prediction.id,
+                prediction.period,
+                prediction.prediction,
+                'Pending',
+                prediction.confidence,
+                Date.now()
+            ]
+        );
+        
+        logger.info(`✅ Prediction saved to database: ${prediction.period}`);
+    } catch (error) {
+        logger.error(`❌ Error saving prediction to database: ${error.message}`);
+    }
+}
+
+async function updatePredictionResult(predictionId, actual, actualNumber, status) {
+    try {
+        await dbClient.query(
+            'UPDATE predictions SET actual = $1, actual_number = $2, status = $3, updated_at = NOW() WHERE id = $4',
+            [actual, actualNumber, status, predictionId]
+        );
+        
+        await dbClient.query(
+            'UPDATE prediction_history SET actual = $1, status = $2 WHERE prediction_id = $3 AND status = $4',
+            [actual, status, predictionId, 'Pending']
+        );
+        
+        logger.info(`✅ Prediction result updated in database: ${predictionId}`);
+    } catch (error) {
+        logger.error(`❌ Error updating prediction result: ${error.message}`);
+    }
+}
+
+async function loadStatsFromDB() {
+    try {
+        const result = await dbClient.query('SELECT * FROM system_stats ORDER BY last_updated DESC LIMIT 1');
+        if (result.rows.length > 0) {
+            const stats = result.rows[0];
+            totalPredictions = stats.total_predictions || 0;
+            totalWins = stats.total_wins || 0;
+            totalLosses = stats.total_losses || 0;
+            consecutiveWins = stats.consecutive_wins || 0;
+            consecutiveLosses = stats.consecutive_losses || 0;
+            logger.info(`✅ Loaded stats from database: ${totalWins}W-${totalLosses}L`);
+        }
+        
+        const weightsResult = await dbClient.query('SELECT * FROM model_weights');
+        for (const row of weightsResult.rows) {
+            if (modelWeights[row.model_name] !== undefined) {
+                modelWeights[row.model_name] = row.weight;
+                modelPerformance[row.model_name] = {
+                    wins: row.wins || 0,
+                    total: row.total || 0,
+                    recentAccuracy: row.recent_accuracy || 0.5
+                };
+            }
+        }
+    } catch (error) {
+        logger.error(`❌ Error loading stats from database: ${error.message}`);
+    }
+}
+
+async function saveStatsToDB() {
+    try {
+        await dbClient.query(`
+            INSERT INTO system_stats (total_predictions, total_wins, total_losses, consecutive_wins, consecutive_losses)
+            VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT (id) DO UPDATE SET
+                total_predictions = EXCLUDED.total_predictions,
+                total_wins = EXCLUDED.total_wins,
+                total_losses = EXCLUDED.total_losses,
+                consecutive_wins = EXCLUDED.consecutive_wins,
+                consecutive_losses = EXCLUDED.consecutive_losses,
+                last_updated = NOW()
+        `, [totalPredictions, totalWins, totalLosses, consecutiveWins, consecutiveLosses]);
+        
+        for (const [modelName, perf] of Object.entries(modelPerformance)) {
+            await dbClient.query(`
+                INSERT INTO model_weights (model_name, weight, wins, total, recent_accuracy)
+                VALUES ($1, $2, $3, $4, $5)
+                ON CONFLICT (model_name) DO UPDATE SET
+                    weight = EXCLUDED.weight,
+                    wins = EXCLUDED.wins,
+                    total = EXCLUDED.total,
+                    recent_accuracy = EXCLUDED.recent_accuracy,
+                    last_updated = NOW()
+            `, [
+                modelName,
+                modelWeights[modelName] || 0.2,
+                perf.wins || 0,
+                perf.total || 0,
+                perf.recentAccuracy || 0.5
+            ]);
+        }
+        
+        logger.info('✅ Stats saved to database');
+    } catch (error) {
+        logger.error(`❌ Error saving stats to database: ${error.message}`);
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════
+// RESULT RESOLUTION & LEARNING
+// ═══════════════════════════════════════════════════════════════
+function resolveResults(latestData) {
+    const resultMap = new Map(latestData.map(r => [r.issueNumber, r]));
+    let newResults = 0;
+    
+    for (const entry of predictionHistory) {
+        if (entry.status === 'Pending' && resultMap.has(entry.period)) {
+            const actual = resultMap.get(entry.period);
+            const isWin = entry.prediction === actual.bigSmall;
+            entry.status = isWin ? 'Win' : 'Loss';
+            entry.actual = actual.bigSmall;
+            entry.actualNumber = actual.number;
+            newResults++;
+
+            if (entry.modelOutputs) {
+                for (const [modelName, output] of Object.entries(entry.modelOutputs)) {
+                    const modelCorrect = output.prediction === actual.bigSmall;
+                    updateModelWeights(modelName, modelCorrect);
+                }
+            }
+
+            // Update in database
+            updatePredictionResult(entry.id, actual.bigSmall, actual.number, entry.status);
+
+            if (isWin) {
+                totalWins++;
+                consecutiveWins++;
+                consecutiveLosses = 0;
+                logger.info(`✅ WIN: ${entry.period} | ${entry.prediction} = ${actual.bigSmall} (${actual.number}) | Conf: ${entry.confidence}%`);
+            } else {
+                totalLosses++;
+                consecutiveLosses++;
+                consecutiveWins = 0;
+                logger.error(`❌ LOSS: ${entry.period} | ${entry.prediction} ≠ ${actual.bigSmall} (${actual.number}) | Conf: ${entry.confidence}%`);
+            }
+            totalPredictions++;
+            predictionsSinceUpdate++;
+        }
+    }
+    
+    // Save updated stats to database
+    saveStatsToDB();
+    
+    return newResults;
+}
+
+async function performContinuousLearning() {
+    if (isTraining) return;
+    if (predictionsSinceUpdate >= CONFIG.MODEL_UPDATE_AFTER_PREDICTIONS ||
+        Date.now() - lastModelUpdate >= CONFIG.CONTINUOUS_LEARNING_INTERVAL) {
+        logger.info('🔄 Triggering model update...');
+        await trainAllModels(dataBuffer);
+        predictionsSinceUpdate = 0;
+        lastModelUpdate = Date.now();
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════
+// SYSTEM INITIALIZATION
+// ═══════════════════════════════════════════════════════════════
+async function initializeSystem(maxRetries = 10) {
+    logger.info('🚀 Initializing WinGo v10.0 System...');
+    
+    // Initialize database first
+    await initializeDatabase();
+    await loadStatsFromDB();
+    
+    let attempts = 0;
+    while (attempts < maxRetries) {
+        try {
+            const initialData = await fetchData();
+            if (initialData.length < CONFIG.MIN_DATA_FOR_PREDICTION) {
+                logger.warn(`Need ${CONFIG.MIN_DATA_FOR_PREDICTION} data points, got ${initialData.length}. Retrying...`);
+                attempts++;
+                await sleep(5000);
+                continue;
+            }
+            dataBuffer = initialData;
+            logger.info(`✓ Data buffer initialized: ${dataBuffer.length} records`);
+            await trainAllModels(dataBuffer);
+            systemReady = true;
+            logger.info('✅ SYSTEM READY');
+            return true;
+        } catch (error) {
+            logger.error(`❌ Initialization attempt ${attempts + 1} failed: ${error.message}`);
+            attempts++;
+            await sleep(5000);
+        }
+    }
+    logger.error('❌ System initialization failed after maximum retries');
+    return false;
+}
+
+// ═══════════════════════════════════════════════════════════════
+// API ENDPOINTS
+// ═══════════════════════════════════════════════════════════════
+app.get('/kom', async (req, res) => {
+    try {
+        if (!systemReady) {
+            return res.status(503).json({
+                status: 'initializing',
+                message: 'System is initializing. Please wait...',
+                data_available: dataBuffer.length,
+                data_required: CONFIG.MIN_DATA_FOR_PREDICTION
+            });
+        }
+        
+        const latestData = await fetchData();
+        if (latestData.length === 0) {
+            return res.status(500).json({ error: 'Failed to fetch latest data' });
+        }
+        
+        updateDataBuffer(latestData);
+        resolveResults(latestData);
+        await performContinuousLearning();
+
+        const latestPeriod = latestData[0].issueNumber;
+        const nextPeriod = calculateNextPeriod(latestPeriod);
+
+        let current = predictionHistory.find(p => p.period === nextPeriod);
+        if (!current && !seenPeriods.has(nextPeriod)) {
+            const result = generateEnsemblePrediction(dataBuffer);
+            current = {
+                id: uuidv4(),
+                period: nextPeriod,
+                prediction: result.prediction,
+                confidence: result.confidence,
+                tier: result.tier,
+                recommendation: result.recommendation,
+                agreement: result.agreement,
+                marketCondition: result.marketCondition,
+                modelOutputs: result.modelOutputs,
+                weights: result.weights,
+                status: 'Pending',
+                actual: null,
+                actualNumber: null,
+                timestamp: Date.now()
+            };
+            predictionHistory.unshift(current);
+            seenPeriods.add(nextPeriod);
+            
+            // Save to database
+            await savePredictionToDB(current);
+            
+            if (predictionHistory.length > 200) {
+                const removed = predictionHistory.pop();
+                seenPeriods.delete(removed.period);
+            }
+        }
+
+        const last15 = predictionHistory
+            .filter(p => p.status !== 'Pending')
+            .slice(0, 15)
+            .map(p => ({
+                period: p.period,
+                prediction: p.prediction,
+                actual: p.actual,
+                result: p.status === 'Win' ? '✅' : '❌',
+                confidence: p.confidence + '%'
+            }));
+
+        const accuracy = totalPredictions > 0 
+            ? ((totalWins / totalPredictions) * 100).toFixed(1) 
+            : '0.0';
+
+        res.json({
+            success: true,
+            current_prediction: {
+                period: current.period,
+                prediction: current.prediction,
+                confidence: current.confidence + '%',
+                tier: current.tier,
+                recommendation: current.recommendation,
+                agreement: current.agreement + '%',
+                market: current.marketCondition
+            },
+            last_15_predictions: last15,
+            record: `${totalWins}W-${totalLosses}L`,
+            accuracy: accuracy + '%',
+            total_predictions: totalPredictions
+        });
+    } catch (error) {
+        logger.error(`/kom Error: ${error.message}`);
+        res.status(500).json({ error: 'Internal server error' });
+    }
+});
+
+app.get('/fox', async (req, res) => {
+    try {
+        if (!systemReady) {
+            return res.status(503).json({
+                status: 'initializing',
+                message: 'System not ready',
+                data_available: dataBuffer.length,
+                data_required: CONFIG.MIN_DATA_FOR_PREDICTION
+            });
+        }
+        
+        const latestData = await fetchData();
+        if (latestData.length === 0) {
+            return res.status(500).json({ error: 'Failed to fetch data' });
+        }
+        
+        updateDataBuffer(latestData);
+        resolveResults(latestData);
+        await performContinuousLearning();
+
+        const latestPeriod = latestData[0].issueNumber;
+        const nextPeriod = calculateNextPeriod(latestPeriod);
+
+        let current = predictionHistory.find(p => p.period === nextPeriod);
+        if (!current && !seenPeriods.has(nextPeriod)) {
+            const result = generateEnsemblePrediction(dataBuffer);
+            current = {
+                id: uuidv4(),
+                period: nextPeriod,
+                prediction: result.prediction,
+                confidence: result.confidence,
+                tier: result.tier,
+                recommendation: result.recommendation,
+                agreement: result.agreement,
+                marketCondition: result.marketCondition,
+                modelOutputs: result.modelOutputs,
+                weights: result.weights,
+                status: 'Pending',
+                actual: null,
+                actualNumber: null,
+                timestamp: Date.now()
+            };
+            predictionHistory.unshift(current);
+            seenPeriods.add(nextPeriod);
+            
+            // Save to database
+            await savePredictionToDB(current);
+        }
+
+        const lastResult = predictionHistory.find(p => p.status !== 'Pending');
+        const accuracy = totalPredictions > 0 
+            ? ((totalWins / totalPredictions) * 100).toFixed(1) 
+            : '0.0';
+        const icon = consecutiveLosses >= 2 ? '🟡' : 
+                     consecutiveWins >= 5 ? '🔥' : '🎯';
+
+        res.json({
+            success: true,
+            current_prediction: {
+                period: current.period,
+                prediction: current.prediction,
+                confidence: current.confidence + '%',
+                tier: current.tier,
+                recommendation: current.recommendation,
+                agreement: current.agreement + '%',
+                market: current.marketCondition,
+                status: `${icon} ACTIVE`
+            },
+            last_result: lastResult ? {
+                period: lastResult.period,
+                prediction: lastResult.prediction,
+                actual: lastResult.actual,
+                result: lastResult.status === 'Win' ? '✅ WIN' : '❌ LOSS'
+            } : null,
+            record: `${totalWins}W-${totalLosses}L`,
+            accuracy: accuracy + '%',
+            consecutive_wins: consecutiveWins,
+            consecutive_losses: consecutiveLosses
+        });
+    } catch (error) {
+        logger.error(`/fox Error: ${error.message}`);
+        res.status(500).json({ error: 'Internal server error' });
+    }
+});
+
+app.get('/stats', async (req, res) => {
+    try {
+        const accuracy = totalPredictions > 0 
+            ? ((totalWins / totalPredictions) * 100).toFixed(2) 
+            : '0.00';
+        
+        const last50 = predictionHistory.filter(p => p.status !== 'Pending').slice(0, 50);
+        const recent50Wins = last50.filter(p => p.status === 'Win').length;
+        const recent50Acc = last50.length > 0 
+            ? ((recent50Wins / last50.length) * 100).toFixed(1) 
+            : '0.0';
+        
+        const last20 = predictionHistory.filter(p => p.status !== 'Pending').slice(0, 20);
+        const recent20Wins = last20.filter(p => p.status === 'Win').length;
+        const recent20Acc = last20.length > 0 
+            ? ((recent20Wins / last20.length) * 100).toFixed(1) 
+            : '0.0';
+
+        const modelStats = Object.entries(modelPerformance).map(([name, perf]) => ({
+            model: name,
+            wins: perf.wins,
+            total: perf.total,
+            accuracy: perf.total > 0 ? ((perf.wins / perf.total) * 100).toFixed(1) + '%' : '0.0%',
+            recent_accuracy: (perf.recentAccuracy * 100).toFixed(1) + '%',
+            weight: (modelWeights[name] * 100).toFixed(1) + '%'
+        })).sort((a, b) => parseFloat(b.recent_accuracy) - parseFloat(a.recent_accuracy));
+
+        // Get database stats
+        let dbPredictions = 0;
+        let dbWins = 0;
+        try {
+            const dbResult = await dbClient.query('SELECT COUNT(*) as total, SUM(CASE WHEN status = \'Win\' THEN 1 ELSE 0 END) as wins FROM predictions WHERE status != \'Pending\'');
+            if (dbResult.rows.length > 0) {
+                dbPredictions = parseInt(dbResult.rows[0].total) || 0;
+                dbWins = parseInt(dbResult.rows[0].wins) || 0;
+            }
+        } catch (error) {
+            logger.error(`Error fetching database stats: ${error.message}`);
+        }
+
+        res.json({
+            success: true,
+            overall: {
+                total_predictions: totalPredictions,
+                wins: totalWins,
+                losses: totalLosses,
+                accuracy: accuracy + '%',
+                consecutive_wins: consecutiveWins,
+                consecutive_losses: consecutiveLosses
+            },
+            database_stats: {
+                total_predictions: dbPredictions,
+                wins: dbWins,
+                losses: dbPredictions - dbWins,
+                accuracy: dbPredictions > 0 ? ((dbWins / dbPredictions) * 100).toFixed(1) + '%' : '0.0%'
+            },
+            recent_performance: {
+                last_20_accuracy: recent20Acc + '%',
+                last_50_accuracy: recent50Acc + '%'
+            },
+            model_performance: modelStats,
+            market_state: {
+                volatility: marketState.volatility.toFixed(3),
+                bias: marketState.bias.toFixed(3),
+                entropy: marketState.entropy.toFixed(3),
+                trend: marketState.recentTrend,
+                confidence: (marketState.confidence * 100).toFixed(1) + '%'
+            },
+            system: {
+                ready: systemReady,
+                data_buffer_size: dataBuffer.length,
+                patterns_learned: patternDatabase.size,
+                markov_states: markovChains.size,
+                neural_network: neuralWeights.inputToHidden ? 'Trained' : 'Uninitialized',
+                predictions_since_update: predictionsSinceUpdate,
+                next_update_in: Math.max(0, CONFIG.MODEL_UPDATE_AFTER_PREDICTIONS - predictionsSinceUpdate)
+            }
+        });
+    } catch (error) {
+        logger.error(`/stats Error: ${error.message}`);
+        res.status(500).json({ error: 'Internal server error' });
+    }
+});
+
+app.get('/check', async (req, res) => {
+    try {
+        const accuracy = totalPredictions > 0 
+            ? ((totalWins / totalPredictions) * 100).toFixed(2) 
+            : '0.00';
+        
+        const modelStats = Object.entries(modelPerformance).map(([name, perf]) => ({
+            model: name,
+            wins: perf.wins,
+            losses: perf.total - perf.wins,
+            total: perf.total,
+            accuracy: perf.total > 0 ? ((perf.wins / perf.total) * 100).toFixed(1) + '%' : '0.0%',
+            recent_accuracy: (perf.recentAccuracy * 100).toFixed(1) + '%',
+            current_weight: (modelWeights[name] * 100).toFixed(1) + '%',
+            status: perf.recentAccuracy >= 0.60 ? '🟢 Good' : 
+                    perf.recentAccuracy >= 0.50 ? '🟡 Average' : '🔴 Poor'
+        })).sort((a, b) => parseFloat(b.recent_accuracy) - parseFloat(a.recent_accuracy));
+
+        // Check database connection
+        let dbStatus = 'Disconnected';
+        try {
+            const dbCheck = await dbClient.query('SELECT 1');
+            dbStatus = 'Connected';
+        } catch (error) {
+            dbStatus = 'Error: ' + error.message;
+        }
+
+        res.json({
+            success: true,
+            system: {
+                version: 'v10.0 - Real Dynamic Intelligent System',
+                status: systemReady ? 'READY' : 'INITIALIZING',
+                ready: systemReady,
+                features: [
+                    'Real Model Training (Not Fake)',
+                    'Dynamic Weight Adjustment',
+                    'Continuous Learning',
+                    'NO Skip System',
+                    'Neural Network with Backpropagation',
+                    'Markov Chains',
+                    'Pattern Recognition',
+                    'Trend Analysis',
+                    'Frequency Analysis',
+                    'PostgreSQL Database',
+                    'WinGo 1Min API Integration'
+                ]
+            },
+            performance: {
+                total_predictions: totalPredictions,
+                total_wins: totalWins,
+                total_losses: totalLosses,
+                overall_accuracy: accuracy + '%',
+                consecutive_wins: consecutiveWins,
+                consecutive_losses: consecutiveLosses
+            },
+            models: modelStats,
+            market_analysis: {
+                volatility: marketState.volatility.toFixed(4),
+                bias: marketState.bias.toFixed(4),
+                entropy: marketState.entropy.toFixed(4),
+                recent_trend: marketState.recentTrend,
+                market_confidence: (marketState.confidence * 100).toFixed(1) + '%'
+            },
+            database: {
+                status: dbStatus,
+                connection: DATABASE_URL.replace(/\/\/.*@/, '//***:***@'),
+                data_buffer_size: dataBuffer.length,
+                predictions_in_db: await getDbPredictionCount()
+            },
+            learning_system: {
+                data_buffer_size: dataBuffer.length,
+                min_required: CONFIG.MIN_DATA_FOR_PREDICTION,
+                patterns_in_database: patternDatabase.size,
+                markov_states_learned: markovChains.size,
+                neural_network_status: neuralWeights.inputToHidden ? 'Trained & Active' : 'Not Initialized',
+                neural_layers: neuralWeights.inputToHidden ? 
+                    `Input(20) → Hidden(${neuralWeights.inputToHidden.length}) → Output(1)` : 'N/A',
+                predictions_since_last_update: predictionsSinceUpdate,
+                updates_after_predictions: CONFIG.MODEL_UPDATE_AFTER_PREDICTIONS,
+                time_based_update_interval: `${CONFIG.CONTINUOUS_LEARNING_INTERVAL / 60000} minutes`
+            },
+            configuration: {
+                min_data_for_prediction: CONFIG.MIN_DATA_FOR_PREDICTION,
+                learning_rate: CONFIG.LEARNING_RATE,
+                momentum: CONFIG.MOMENTUM,
+                sequence_lengths: CONFIG.SEQUENCE_LENGTHS,
+                markov_order: CONFIG.MARKOV_ORDER,
+                no_skip_system: true,
+                dynamic_thresholds: true
+            }
+        });
+    } catch (error) {
+        logger.error(`/check Error: ${error.message}`);
+        res.status(500).json({ error: 'Internal server error' });
+    }
+});
+
+async function getDbPredictionCount() {
+    try {
+        const result = await dbClient.query('SELECT COUNT(*) FROM predictions');
+        return result.rows[0]?.count || 0;
+    } catch (error) {
+        return 'Error';
+    }
+}
+
+function calculateNextPeriod(currentPeriod) {
+    // Extract the numeric part (last 4-5 digits) and increment
+    const match = currentPeriod.match(/\d{4,5}$/);
+    if (match) {
+        const num = parseInt(match[0]);
+        const nextNum = num + 1;
+        // Keep the same format
+        if (match[0].length === 4) {
+            return currentPeriod.slice(0, -4) + String(nextNum).padStart(4, '0');
+        } else if (match[0].length === 5) {
+            return currentPeriod.slice(0, -5) + String(nextNum).padStart(5, '0');
+        }
+    }
+    // Fallback: if we can't parse, just add 1 to the last part
+    return currentPeriod + '_next';
+}
+
+app.get('/', (req, res) => {
+    const accuracy = totalPredictions > 0 
+        ? ((totalWins / totalPredictions) * 100).toFixed(1) 
+        : '0.0';
+    res.send(`
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>WinGo AI v10.0 - Real Dynamic System</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: 'Segoe UI', system-ui, sans-serif;
+            background: linear-gradient(135deg, #1e3a8a 0%, #7c3aed 100%);
+            color: white;
+            min-height: 100vh;
+            padding: 20px;
+        }
+        .container {
+            max-width: 1100px;
+            margin: 0 auto;
+            background: rgba(0,0,0,0.4);
+            padding: 40px;
+            border-radius: 20px;
+            backdrop-filter: blur(15px);
+            box-shadow: 0 25px 70px rgba(0,0,0,0.4);
+        }
+        h1 { 
+            font-size: 52px; 
+            text-align: center;
+            background: linear-gradient(90deg, #10b981, #3b82f6, #8b5cf6);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            font-weight: 900;
+            margin-bottom: 10px;
+        }
+        .version { 
+            text-align: center; 
+            color: #a78bfa; 
+            font-size: 18px;
+            margin-bottom: 35px;
+            font-weight: 700;
+        }
+        .badge {
+            display: inline-block;
+            background: linear-gradient(135deg, #10b981, #059669);
+            padding: 8px 16px;
+            border-radius: 20px;
+            font-size: 13px;
+            font-weight: 700;
+            margin: 5px;
+            box-shadow: 0 4px 12px rgba(16, 185, 129, 0.4);
+        }
+        .stats {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 15px;
+            margin-bottom: 30px;
+        }
+        .stat-card {
+            background: linear-gradient(135deg, rgba(59, 130, 246, 0.2), rgba(139, 92, 246, 0.2));
+            padding: 25px;
+            border-radius: 15px;
+            text-align: center;
+            border: 2px solid rgba(139, 92, 246, 0.3);
+            transition: transform 0.3s;
+        }
+        .stat-card:hover {
+            transform: translateY(-5px);
+        }
+        .stat-value {
+            font-size: 36px;
+            font-weight: 800;
+            color: #10b981;
+            margin-bottom: 8px;
+        }
+        .stat-label {
+            font-size: 14px;
+            color: #cbd5e1;
+            font-weight: 600;
+        }
+        .features {
+            background: rgba(255,255,255,0.08);
+            padding: 30px;
+            border-radius: 18px;
+            margin-bottom: 25px;
+            border: 1px solid rgba(255,255,255,0.1);
+        }
+        .features h3 { 
+            color: #10b981; 
+            margin-bottom: 20px; 
+            font-size: 22px;
+            font-weight: 800;
+        }
+        .feature-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+            gap: 12px;
+        }
+        .feature-item {
+            padding: 12px 16px;
+            background: rgba(16, 185, 129, 0.1);
+            border-radius: 10px;
+            font-size: 14px;
+            font-weight: 600;
+            border-left: 3px solid #10b981;
+        }
+        .endpoints {
+            background: rgba(255,255,255,0.08);
+            padding: 30px;
+            border-radius: 18px;
+            border: 1px solid rgba(255,255,255,0.1);
+        }
+        .endpoints h3 { 
+            color: #3b82f6; 
+            margin-bottom: 25px; 
+            font-size: 22px;
+            font-weight: 800;
+        }
+        .endpoint { 
+            background: rgba(59, 130, 246, 0.1); 
+            padding: 18px; 
+            border-radius: 12px; 
+            margin: 12px 0;
+            border-left: 4px solid #3b82f6;
+        }
+        .endpoint-name { 
+            color: #3b82f6; 
+            font-weight: 800; 
+            font-size: 16px;
+            margin-bottom: 6px;
+        }
+        .endpoint-desc { 
+            font-size: 14px; 
+            color: #cbd5e1; 
+            margin-bottom: 8px;
+        }
+        .endpoint-url {
+            font-family: 'Courier New', monospace;
+            color: #60a5fa;
+            font-size: 13px;
+            background: rgba(0,0,0,0.3);
+            padding: 6px 10px;
+            border-radius: 6px;
+            display: inline-block;
+        }
+        .footer {
+            text-align: center;
+            margin-top: 35px;
+            padding-top: 25px;
+            border-top: 2px solid rgba(255,255,255,0.2);
+            color: #cbd5e1;
+            font-size: 14px;
+        }
+        .highlight { 
+            color: #10b981; 
+            font-weight: 800; 
+        }
+        .status-indicator {
+            display: inline-block;
+            width: 12px;
+            height: 12px;
+            border-radius: 50%;
+            background: ${systemReady ? '#10b981' : '#f59e0b'};
+            margin-right: 8px;
+            animation: pulse 2s infinite;
+        }
+        @keyframes pulse {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.5; }
+        }
+        .database-info {
+            background: rgba(16, 185, 129, 0.1);
+            padding: 20px;
+            border-radius: 12px;
+            margin-bottom: 20px;
+            border-left: 4px solid #10b981;
+        }
+        .api-info {
+            background: rgba(139, 92, 246, 0.1);
+            padding: 20px;
+            border-radius: 12px;
+            margin-bottom: 20px;
+            border-left: 4px solid #8b5cf6;
+        }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>🧠 WinGo AI v10.0</h1>
+        <div class="version">
+            Real Dynamic Intelligent System with PostgreSQL & Real-Time API
+            <br>
+            <span class="badge">✨ NO FAKE LEARNING</span>
+            <span class="badge">🚫 NO SKIP SYSTEM</span>
+            <span class="badge">🐘 POSTGRESQL</span>
+            <span class="badge">🔗 REAL-TIME API</span>
+        </div>
+        
+        <div class="api-info">
+            <h3>🎰 WinGo 1Min API Generator Active</h3>
+            <p>📡 Fetching real-time data from WinGo 1Min lottery API</p>
+            <p>🔄 URL dynamically generated for current time</p>
+            <p>📊 Always predicting the upcoming pending result</p>
+        </div>
+        
+        <div class="database-info">
+            <h3>🗄️ PostgreSQL Database Connected</h3>
+            <p>💾 All predictions saved to database</p>
+            <p>📈 Stats persistence across restarts</p>
+            <p>🔍 Historical data tracking enabled</p>
+        </div>
+        
+        <div class="stats">
+            <div class="stat-card">
+                <div class="stat-value">${accuracy}%</div>
+                <div class="stat-label">Accuracy</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value">${totalWins}</div>
+                <div class="stat-label">Total Wins</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value">${totalLosses}</div>
+                <div class="stat-label">Total Losses</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value">${totalPredictions}</div>
+                <div class="stat-label">Total Predictions</div>
+            </div>
+        </div>
+        
+        <div class="features">
+            <h3>🚀 Real Intelligence Features</h3>
+            <div class="feature-grid">
+                <div class="feature-item">✓ Real Neural Network Training</div>
+                <div class="feature-item">✓ Backpropagation Learning</div>
+                <div class="feature-item">✓ Dynamic Weight Adjustment</div>
+                <div class="feature-item">✓ Markov Chain Analysis</div>
+                <div class="feature-item">✓ Pattern Recognition</div>
+                <div class="feature-item">✓ Continuous Learning</div>
+                <div class="feature-item">✓ Trend Analysis</div>
+                <div class="feature-item">✓ Frequency Analysis</div>
+                <div class="feature-item">✓ Market State Detection</div>
+                <div class="feature-item">✓ Ensemble Prediction</div>
+                <div class="feature-item">✓ NO Skip System</div>
+                <div class="feature-item">✓ Always Predicts</div>
+                <div class="feature-item">✓ PostgreSQL Database</div>
+                <div class="feature-item">✓ WinGo 1Min API Integration</div>
+                <div class="feature-item">✓ Real-time Data Fetching</div>
+                <div class="feature-item">✓ Persistent Stats Storage</div>
+            </div>
+        </div>
+        
+        <div class="features">
+            <h3>📊 Model Performance Tracking</h3>
+            <div class="feature-grid">
+                <div class="feature-item">Pattern Model: ${(modelWeights.pattern * 100).toFixed(1)}% weight</div>
+                <div class="feature-item">Markov Model: ${(modelWeights.markov * 100).toFixed(1)}% weight</div>
+                <div class="feature-item">Frequency Model: ${(modelWeights.frequency * 100).toFixed(1)}% weight</div>
+                <div class="feature-item">Neural Model: ${(modelWeights.neural * 100).toFixed(1)}% weight</div>
+                <div class="feature-item">Trend Model: ${(modelWeights.trend * 100).toFixed(1)}% weight</div>
+            </div>
+        </div>
+        
+        <div class="endpoints">
+            <h3>📍 API Endpoints</h3>
+            <div class="endpoint">
+                <div class="endpoint-name">🎯 /kom</div>
+                <div class="endpoint-desc">Current prediction + last 15 results with full details</div>
+                <div class="endpoint-url">GET /kom</div>
+            </div>
+            <div class="endpoint">
+                <div class="endpoint-name">📊 /stats</div>
+                <div class="endpoint-desc">Detailed statistics including model performance, market state, and database stats</div>
+                <div class="endpoint-url">GET /stats</div>
+            </div>
+            <div class="endpoint">
+                <div class="endpoint-name">🦊 /fox</div>
+                <div class="endpoint-desc">Current live prediction with last result</div>
+                <div class="endpoint-url">GET /fox</div>
+            </div>
+            <div class="endpoint">
+                <div class="endpoint-name">⚙️ /check</div>
+                <div class="endpoint-desc">Complete system diagnostics and health check including database status</div>
+                <div class="endpoint-url">GET /check</div>
+            </div>
+        </div>
+        
+        <div class="footer">
+            <p><strong class="highlight">Real AI • Real Learning • Real Predictions • Real Database</strong></p>
+            <p style="margin-top: 10px;">Starts predicting immediately after ${CONFIG.MIN_DATA_FOR_PREDICTION} data points</p>
+            <p style="margin-top: 10px;">
+                <span class="status-indicator"></span>
+                Status: <span class="highlight">${systemReady ? 'READY' : 'INITIALIZING'}</span> | 
+                Patterns: <span class="highlight">${patternDatabase.size}</span> | 
+                Markov States: <span class="highlight">${markovChains.size}</span> |
+                Data Points: <span class="highlight">${dataBuffer.length}</span>
+            </p>
+        </div>
+    </div>
+</body>
+</html>
+    `);
+});
+
+// ═══════════════════════════════════════════════════════════════
+// SERVER STARTUP
+// ═══════════════════════════════════════════════════════════════
+async function startServer() {
+    try {
+        await initializeSystem();
+        app.listen(PORT, () => {
+            logger.info('');
+            logger.info('╔══════════════════════════════════════════════════════════════════════════════════════╗');
+            logger.info('║  🧠 WinGo AI v10.0 - REAL DYNAMIC INTELLIGENT SYSTEM WITH POSTGRESQL & WINGO 1MIN   ║');
+            logger.info('║  No Fake Learning | No Skip System | Real AI | PostgreSQL Database                  ║');
+            logger.info('╚══════════════════════════════════════════════════════════════════════════════════════╝');
+            logger.info('');
+            logger.info(`📡 Server running on http://localhost:${PORT}`);
+            logger.info('');
+            logger.info('📍 API Endpoints:');
+            logger.info('   GET /kom    - Current prediction + last 15 results');
+            logger.info('   GET /stats  - Detailed statistics & model performance');
+            logger.info('   GET /fox    - Live prediction with last result');
+            logger.info('   GET /check  - Complete system diagnostics');
+            logger.info('');
+            logger.info('🗄️ Database:');
+            logger.info(`   Connected to: ${DATABASE_URL.split('@')[1] || DATABASE_URL}`);
+            logger.info('   PostgreSQL database for persistent storage');
+            logger.info('');
+            logger.info('🎰 WinGo 1Min API:');
+            logger.info('   Dynamic URL generation for real-time data');
+            logger.info('   Always predicts upcoming pending result');
+            logger.info('   No skip system - always provides predictions');
+            logger.info('');
+            logger.info('🤖 Real AI Features:');
+            logger.info('   • Neural Network with Backpropagation');
+            logger.info('   • Markov Chain Analysis');
+            logger.info('   • Dynamic Pattern Recognition');
+            logger.info('   • Continuous Learning System');
+            logger.info('   • Adaptive Weight Adjustment');
+            logger.info('   • Market State Detection');
+            logger.info('   • NO Skip System - Always Predicts');
+            logger.info('   • PostgreSQL Database Integration');
+            logger.info('   • WinGo 1Min Real-Time API');
+            logger.info('');
+            logger.info('⚙️ Configuration:');
+            logger.info(`   • Min Data Required: ${CONFIG.MIN_DATA_FOR_PREDICTION}`);
+            logger.info(`   • Learning Rate: ${CONFIG.LEARNING_RATE}`);
+            logger.info(`   • Model Update After: ${CONFIG.MODEL_UPDATE_AFTER_PREDICTIONS} predictions`);
+            logger.info(`   • Time-based Update: Every ${CONFIG.CONTINUOUS_LEARNING_INTERVAL / 60000} minutes`);
+        });
+    } catch (err) {
+        logger.error('Failed to start server:', err);
+        process.exit(1);
+    }
+}
+
+// Graceful shutdown
+process.on('SIGTERM', async () => {
+    logger.info('SIGTERM received, saving stats to database...');
+    await saveStatsToDB();
+    await dbClient.end();
+    process.exit(0);
+});
+
+process.on('SIGINT', async () => {
+    logger.info('SIGINT received, saving stats to database...');
+    await saveStatsToDB();
+    await dbClient.end();
+    process.exit(0);
+});
+
+startServer();
